@@ -20,6 +20,15 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+// isLongcatToolConvertEnabled checks if the longcat tool call conversion is enabled
+// for the given provider based on the OpenAI compatibility configuration.
+func (e *OpenAICompatExecutor) isLongcatToolConvertEnabled(auth *cliproxyauth.Auth) bool {
+	if compat := e.resolveCompatConfig(auth); compat != nil {
+		return compat.LongcatToolConvert
+	}
+	return false
+}
+
 // OpenAICompatExecutor implements a stateless executor for OpenAI-compatible providers.
 // It performs request/response translation and executes against the provider base URL
 // using per-auth credentials (API key) and per-auth HTTP transport (proxy) from context.
@@ -165,6 +174,10 @@ func (e *OpenAICompatExecutor) Execute(ctx context.Context, auth *cliproxyauth.A
 		recordAPIResponseError(ctx, e.cfg, err)
 		return resp, err
 	}
+	// Apply longcat tool call conversion if enabled for this provider
+	if e.isLongcatToolConvertEnabled(auth) && util.ContainsLongcatToolCall(body) {
+		body = util.ConvertLongcatResponse(body)
+	}
 	appendAPIResponseChunk(ctx, e.cfg, body)
 	reporter.publish(ctx, parseOpenAIUsage(body))
 	// Ensure we at least record the request even if upstream doesn't return usage
@@ -257,6 +270,7 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 		err = statusErr{code: httpResp.StatusCode, msg: string(b)}
 		return nil, err
 	}
+	longcatConvert := e.isLongcatToolConvertEnabled(auth)
 	out := make(chan cliproxyexecutor.StreamChunk)
 	go func() {
 		defer close(out)
@@ -268,6 +282,11 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 		scanner := bufio.NewScanner(httpResp.Body)
 		scanner.Buffer(nil, 52_428_800) // 50MB
 		var param any
+		// Create longcat stream accumulator if conversion is enabled
+		var longcatAcc *util.LongcatStreamAccumulator
+		if longcatConvert {
+			longcatAcc = util.NewLongcatStreamAccumulator()
+		}
 		for scanner.Scan() {
 			line := scanner.Bytes()
 			appendAPIResponseChunk(ctx, e.cfg, line)
@@ -279,6 +298,30 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 			}
 
 			if !bytes.HasPrefix(line, []byte("data:")) {
+				continue
+			}
+
+			// Apply longcat tool call conversion to SSE data if enabled.
+			// The accumulator buffers partial tool call tags that span chunks.
+			if longcatConvert && longcatAcc != nil {
+				jsonData := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
+				if bytes.Equal(jsonData, []byte("[DONE]")) {
+					// Pass through the [DONE] marker to the translator
+					chunks := sdktranslator.TranslateStream(ctx, to, from, req.Model, opts.OriginalRequest, translated, bytes.Clone(line), &param)
+					for i := range chunks {
+						out <- cliproxyexecutor.StreamChunk{Payload: []byte(chunks[i])}
+					}
+					continue
+				}
+				processedChunks := longcatAcc.ProcessChunk(jsonData)
+				for _, pc := range processedChunks {
+					// Re-wrap as SSE data line for the translator
+					sseLine := append([]byte("data: "), pc...)
+					chunks := sdktranslator.TranslateStream(ctx, to, from, req.Model, opts.OriginalRequest, translated, sseLine, &param)
+					for i := range chunks {
+						out <- cliproxyexecutor.StreamChunk{Payload: []byte(chunks[i])}
+					}
+				}
 				continue
 			}
 

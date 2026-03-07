@@ -474,6 +474,12 @@ type OpenAICompatibility struct {
 
 	// Headers optionally adds extra HTTP headers for requests sent to this provider.
 	Headers map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"`
+
+	// LongcatToolConvert enables post-processing of response content to convert
+	// Meituan longcat model's custom <longcat_tool_call> XML tags into standard
+	// OpenAI tool_calls JSON format. This allows clients like Kilo Code to
+	// recognize tool invocations from the longcat model.
+	LongcatToolConvert bool `yaml:"longcat-tool-convert,omitempty" json:"longcat-tool-convert,omitempty"`
 }
 
 // OpenAICompatibilityAPIKey represents an API key configuration with optional proxy setting.
