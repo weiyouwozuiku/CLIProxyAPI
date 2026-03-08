@@ -319,3 +319,107 @@ func TestLongcatStreamAccumulator_Passthrough(t *testing.T) {
 		t.Fatal("expected passthrough to return original chunk")
 	}
 }
+
+func TestConvertLongcatResponse_ReasoningContent(t *testing.T) {
+	// Simulate longcat-thinking model: content is null, tool call XML is in reasoning_content
+	response := `{
+		"id": "chatcmpl-123",
+		"object": "chat.completion",
+		"choices": [{
+			"index": 0,
+			"message": {
+				"role": "assistant",
+				"content": null,
+				"reasoning_content": "Let me check the files.\n<longcat_tool_call>list_files\n<longcat_arg_key>path</longcat_arg_key>\n<longcat_arg_value>.</longcat_arg_value>\n<longcat_arg_key>recursive</longcat_arg_key>\n<longcat_arg_value>true</longcat_arg_value>\n</longcat_tool_call>"
+			},
+			"finish_reason": "stop"
+		}]
+	}`
+
+	result := ConvertLongcatResponse([]byte(response))
+	r := gjson.ParseBytes(result)
+
+	// Should have tool_calls
+	toolCalls := r.Get("choices.0.message.tool_calls")
+	if !toolCalls.Exists() {
+		t.Fatal("expected tool_calls to exist")
+	}
+	if toolCalls.Get("#").Int() != 1 {
+		t.Fatalf("expected 1 tool call, got %d", toolCalls.Get("#").Int())
+	}
+	if toolCalls.Get("0.function.name").String() != "list_files" {
+		t.Fatalf("expected function name 'list_files', got %q", toolCalls.Get("0.function.name").String())
+	}
+
+	// reasoning_content should be cleaned
+	rc := r.Get("choices.0.message.reasoning_content").String()
+	if strings.Contains(rc, "longcat_tool_call") {
+		t.Fatalf("reasoning_content should not contain longcat tags, got: %s", rc)
+	}
+	if !strings.Contains(rc, "Let me check the files.") {
+		t.Fatalf("reasoning_content should contain text before tool call, got: %s", rc)
+	}
+
+	// content should be set to empty string (was null)
+	content := r.Get("choices.0.message.content")
+	if !content.Exists() {
+		t.Fatal("content should exist after conversion")
+	}
+	if content.String() != "" {
+		t.Fatalf("content should be empty string, got %q", content.String())
+	}
+
+	// finish_reason should be tool_calls
+	if r.Get("choices.0.finish_reason").String() != "tool_calls" {
+		t.Fatalf("expected finish_reason 'tool_calls', got %q", r.Get("choices.0.finish_reason").String())
+	}
+}
+
+func TestConvertLongcatStreamChunk_ReasoningContent(t *testing.T) {
+	// Complete tool call in delta.reasoning_content, delta.content absent
+	chunk := `{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"reasoning_content":"<longcat_tool_call>execute_command\n<longcat_arg_key>command</longcat_arg_key>\n<longcat_arg_value>pwd</longcat_arg_value>\n</longcat_tool_call>"},"finish_reason":null}]}`
+
+	result := ConvertLongcatStreamChunk([]byte(chunk))
+	r := gjson.ParseBytes(result)
+
+	// reasoning_content should be removed (it was only tool call xml)
+	rc := r.Get("choices.0.delta.reasoning_content")
+	if rc.Exists() && rc.String() != "" {
+		t.Fatalf("reasoning_content should be empty or deleted, got: %s", rc.String())
+	}
+
+	// Should have tool_calls
+	if !r.Get("choices.0.delta.tool_calls").Exists() {
+		t.Fatal("expected tool_calls in delta")
+	}
+	if r.Get("choices.0.delta.tool_calls.0.function.name").String() != "execute_command" {
+		t.Fatalf("expected function name 'execute_command'")
+	}
+}
+
+func TestLongcatStreamAccumulator_ReasoningContentSpanChunks(t *testing.T) {
+	acc := NewLongcatStreamAccumulator()
+
+	// Chunk 1: start of tool call in reasoning_content (no content field)
+	chunk1 := []byte(`{"id":"1","choices":[{"index":0,"delta":{"reasoning_content":"<longcat_tool_call>execute_command\n<longcat_arg_key>command</longcat_arg_key>"},"finish_reason":null}]}`)
+	// Chunk 2: rest of tool call in reasoning_content
+	chunk2 := []byte(`{"id":"1","choices":[{"index":0,"delta":{"reasoning_content":"\n<longcat_arg_value>git status</longcat_arg_value>\n</longcat_tool_call>"},"finish_reason":null}]}`)
+
+	results1 := acc.ProcessChunk(chunk1)
+	if len(results1) != 0 {
+		t.Fatalf("expected 0 results from partial chunk, got %d", len(results1))
+	}
+
+	results2 := acc.ProcessChunk(chunk2)
+	if len(results2) == 0 {
+		t.Fatal("expected results after complete tool call")
+	}
+
+	r := gjson.ParseBytes(results2[0])
+	if !r.Get("choices.0.delta.tool_calls").Exists() {
+		t.Fatal("expected tool_calls in output")
+	}
+	if r.Get("choices.0.delta.tool_calls.0.function.name").String() != "execute_command" {
+		t.Fatal("expected function name 'execute_command'")
+	}
+}

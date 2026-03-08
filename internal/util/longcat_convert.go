@@ -109,12 +109,21 @@ func parseSingleToolCall(inner string) LongcatToolCall {
 	keys := longcatArgKeyRe.FindAllStringSubmatch(inner, -1)
 	values := longcatArgValueRe.FindAllStringSubmatch(inner, -1)
 
-	args := make(map[string]string)
+	// Use map[string]any to support different types (strings, arrays, objects)
+	args := make(map[string]any)
 	for i := 0; i < len(keys) && i < len(values); i++ {
 		key := strings.TrimSpace(keys[i][1])
 		value := strings.TrimSpace(values[i][1])
 		if key != "" {
-			args[key] = value
+			// Try to parse value as JSON to handle arrays and objects
+			// If it's not valid JSON, treat it as a string
+			var parsedValue any
+			if err := json.Unmarshal([]byte(value), &parsedValue); err == nil {
+				args[key] = parsedValue
+			} else {
+				// Keep as string if not valid JSON
+				args[key] = value
+			}
 		}
 	}
 
@@ -158,10 +167,10 @@ func extractFunctionName(inner string) string {
 }
 
 // ConvertLongcatResponse converts a non-streaming OpenAI-format response JSON
-// that may contain longcat tool call tags in the content into standard OpenAI format
-// with proper tool_calls array.
+// that may contain longcat tool call tags in the content (or reasoning_content
+// for thinking models) into standard OpenAI format with proper tool_calls array.
 func ConvertLongcatResponse(rawJSON []byte) []byte {
-	// Check all choices for longcat tool calls in message content
+	// Check all choices for longcat tool calls in message content or reasoning_content
 	choices := gjson.GetBytes(rawJSON, "choices")
 	if !choices.Exists() || !choices.IsArray() {
 		return rawJSON
@@ -169,32 +178,42 @@ func ConvertLongcatResponse(rawJSON []byte) []byte {
 
 	result := rawJSON
 	choices.ForEach(func(key, choice gjson.Result) bool {
-		content := choice.Get("message.content")
-		if !content.Exists() || content.Type != gjson.String {
-			return true
-		}
-
-		contentStr := content.String()
-		if !strings.Contains(contentStr, longcatToolCallStart) {
-			return true
-		}
-
-		toolCalls, cleanedContent := ParseLongcatToolCalls(contentStr)
-		if len(toolCalls) == 0 {
-			return true
-		}
-
 		idx := key.Int()
 		basePath := fmt.Sprintf("choices.%d.message", idx)
 
-		// Update content
-		result, _ = sjson.SetBytes(result, basePath+".content", cleanedContent)
+		// Try content field first
+		content := choice.Get("message.content")
+		if content.Exists() && content.Type == gjson.String {
+			contentStr := content.String()
+			if strings.Contains(contentStr, longcatToolCallStart) {
+				toolCalls, cleanedContent := ParseLongcatToolCalls(contentStr)
+				if len(toolCalls) > 0 {
+					result, _ = sjson.SetBytes(result, basePath+".content", cleanedContent)
+					result, _ = sjson.SetBytes(result, basePath+".tool_calls", toolCalls)
+					result, _ = sjson.SetBytes(result, fmt.Sprintf("choices.%d.finish_reason", idx), "tool_calls")
+					return true
+				}
+			}
+		}
 
-		// Add tool_calls array
-		result, _ = sjson.SetBytes(result, basePath+".tool_calls", toolCalls)
-
-		// Set finish_reason to "tool_calls" when tool calls are present
-		result, _ = sjson.SetBytes(result, fmt.Sprintf("choices.%d.finish_reason", idx), "tool_calls")
+		// Fallback: check reasoning_content for thinking models that embed
+		// tool call XML in the reasoning output instead of content.
+		reasoning := choice.Get("message.reasoning_content")
+		if reasoning.Exists() && reasoning.Type == gjson.String {
+			reasoningStr := reasoning.String()
+			if strings.Contains(reasoningStr, longcatToolCallStart) {
+				toolCalls, cleanedReasoning := ParseLongcatToolCalls(reasoningStr)
+				if len(toolCalls) > 0 {
+					result, _ = sjson.SetBytes(result, basePath+".reasoning_content", cleanedReasoning)
+					result, _ = sjson.SetBytes(result, basePath+".tool_calls", toolCalls)
+					// Ensure content field exists so clients see a valid assistant message
+					if !content.Exists() || content.Type == gjson.Null {
+						result, _ = sjson.SetBytes(result, basePath+".content", "")
+					}
+					result, _ = sjson.SetBytes(result, fmt.Sprintf("choices.%d.finish_reason", idx), "tool_calls")
+				}
+			}
+		}
 
 		return true
 	})
@@ -203,7 +222,8 @@ func ConvertLongcatResponse(rawJSON []byte) []byte {
 }
 
 // ConvertLongcatStreamChunk converts a single SSE streaming chunk that may contain
-// longcat tool call tags in delta.content into standard OpenAI format.
+// longcat tool call tags in delta.content (or delta.reasoning_content for thinking
+// models) into standard OpenAI format.
 // This is for chunks where the complete tool call is contained in a single chunk.
 func ConvertLongcatStreamChunk(rawJSON []byte) []byte {
 	choices := gjson.GetBytes(rawJSON, "choices")
@@ -213,36 +233,45 @@ func ConvertLongcatStreamChunk(rawJSON []byte) []byte {
 
 	result := rawJSON
 	choices.ForEach(func(key, choice gjson.Result) bool {
-		content := choice.Get("delta.content")
-		if !content.Exists() || content.Type != gjson.String {
-			return true
-		}
-
-		contentStr := content.String()
-		if !strings.Contains(contentStr, longcatToolCallStart) || !strings.Contains(contentStr, longcatToolCallEnd) {
-			return true
-		}
-
-		toolCalls, cleanedContent := ParseLongcatToolCalls(contentStr)
-		if len(toolCalls) == 0 {
-			return true
-		}
-
 		idx := key.Int()
 		basePath := fmt.Sprintf("choices.%d.delta", idx)
 
-		// Update content
-		if cleanedContent == "" {
-			result, _ = sjson.DeleteBytes(result, basePath+".content")
-		} else {
-			result, _ = sjson.SetBytes(result, basePath+".content", cleanedContent)
+		// Try content field first
+		content := choice.Get("delta.content")
+		if content.Exists() && content.Type == gjson.String {
+			contentStr := content.String()
+			if strings.Contains(contentStr, longcatToolCallStart) && strings.Contains(contentStr, longcatToolCallEnd) {
+				toolCalls, cleanedContent := ParseLongcatToolCalls(contentStr)
+				if len(toolCalls) > 0 {
+					if cleanedContent == "" {
+						result, _ = sjson.DeleteBytes(result, basePath+".content")
+					} else {
+						result, _ = sjson.SetBytes(result, basePath+".content", cleanedContent)
+					}
+					result, _ = sjson.SetBytes(result, basePath+".tool_calls", toolCalls)
+					result, _ = sjson.SetBytes(result, fmt.Sprintf("choices.%d.finish_reason", idx), "tool_calls")
+					return true
+				}
+			}
 		}
 
-		// Add tool_calls to delta
-		result, _ = sjson.SetBytes(result, basePath+".tool_calls", toolCalls)
-
-		// Set finish_reason to "tool_calls"
-		result, _ = sjson.SetBytes(result, fmt.Sprintf("choices.%d.finish_reason", idx), "tool_calls")
+		// Fallback: check reasoning_content for thinking models
+		reasoning := choice.Get("delta.reasoning_content")
+		if reasoning.Exists() && reasoning.Type == gjson.String {
+			reasoningStr := reasoning.String()
+			if strings.Contains(reasoningStr, longcatToolCallStart) && strings.Contains(reasoningStr, longcatToolCallEnd) {
+				toolCalls, cleanedReasoning := ParseLongcatToolCalls(reasoningStr)
+				if len(toolCalls) > 0 {
+					if cleanedReasoning == "" {
+						result, _ = sjson.DeleteBytes(result, basePath+".reasoning_content")
+					} else {
+						result, _ = sjson.SetBytes(result, basePath+".reasoning_content", cleanedReasoning)
+					}
+					result, _ = sjson.SetBytes(result, basePath+".tool_calls", toolCalls)
+					result, _ = sjson.SetBytes(result, fmt.Sprintf("choices.%d.finish_reason", idx), "tool_calls")
+				}
+			}
+		}
 
 		return true
 	})
@@ -255,6 +284,8 @@ func ConvertLongcatStreamChunk(rawJSON []byte) []byte {
 type LongcatStreamAccumulator struct {
 	// accumulating indicates we are in the middle of accumulating a tool call block
 	accumulating bool
+	// reasoningMode is true when accumulating from reasoning_content instead of content
+	reasoningMode bool
 	// accumulated content within a tool call block (between start and end tags)
 	buffer strings.Builder
 	// prefix content before the tool call block in the current accumulation
@@ -277,7 +308,15 @@ func NewLongcatStreamAccumulator() *LongcatStreamAccumulator {
 //   - lines: processed SSE data lines to emit (without "data: " prefix)
 //   - Each line is a complete JSON chunk ready to be prefixed with "data: "
 func (a *LongcatStreamAccumulator) ProcessChunk(jsonData []byte) [][]byte {
-	content := gjson.GetBytes(jsonData, "choices.0.delta.content")
+	// Determine which field contains the text: try content first, then reasoning_content
+	contentField := "choices.0.delta.content"
+	isReasoning := false
+	content := gjson.GetBytes(jsonData, contentField)
+	if !content.Exists() || content.Type != gjson.String {
+		contentField = "choices.0.delta.reasoning_content"
+		content = gjson.GetBytes(jsonData, contentField)
+		isReasoning = true
+	}
 	if !content.Exists() || content.Type != gjson.String {
 		if !a.accumulating {
 			return [][]byte{cloneBytes(jsonData)}
@@ -303,6 +342,7 @@ func (a *LongcatStreamAccumulator) ProcessChunk(jsonData []byte) [][]byte {
 
 		// Start accumulating
 		a.accumulating = true
+		a.reasoningMode = isReasoning
 		a.buffer.Reset()
 
 		// Split content at the start tag
@@ -313,7 +353,7 @@ func (a *LongcatStreamAccumulator) ProcessChunk(jsonData []byte) [][]byte {
 
 		// If there's prefix content, emit it immediately
 		if strings.TrimSpace(a.prefixContent) != "" {
-			prefixChunk, _ := sjson.SetBytes(jsonData, "choices.0.delta.content", a.prefixContent)
+			prefixChunk, _ := sjson.SetBytes(jsonData, contentField, a.prefixContent)
 			return [][]byte{prefixChunk}
 		}
 
@@ -329,20 +369,26 @@ func (a *LongcatStreamAccumulator) ProcessChunk(jsonData []byte) [][]byte {
 		if strings.Contains(accumulated, longcatToolCallEnd) {
 			a.accumulating = false
 
+			// Determine which field to write based on how accumulation started
+			field := "choices.0.delta.content"
+			if a.reasoningMode {
+				field = "choices.0.delta.reasoning_content"
+			}
+
 			// Parse the accumulated content
 			toolCalls, cleanedContent := ParseLongcatToolCalls(accumulated)
 			if len(toolCalls) == 0 {
 				// False alarm, emit accumulated content as-is
-				out, _ := sjson.SetBytes(a.lastChunkTemplate, "choices.0.delta.content", accumulated)
+				out, _ := sjson.SetBytes(a.lastChunkTemplate, field, accumulated)
 				return [][]byte{out}
 			}
 
 			// Build the tool call chunk
 			out := a.lastChunkTemplate
 			if cleanedContent == "" {
-				out, _ = sjson.DeleteBytes(out, "choices.0.delta.content")
+				out, _ = sjson.DeleteBytes(out, field)
 			} else {
-				out, _ = sjson.SetBytes(out, "choices.0.delta.content", cleanedContent)
+				out, _ = sjson.SetBytes(out, field, cleanedContent)
 			}
 			out, _ = sjson.SetBytes(out, "choices.0.delta.tool_calls", toolCalls)
 			out, _ = sjson.SetBytes(out, "choices.0.finish_reason", "tool_calls")
@@ -364,11 +410,11 @@ func (a *LongcatStreamAccumulator) ProcessChunk(jsonData []byte) [][]byte {
 					prefix := afterContent[:idx]
 					a.buffer.WriteString(afterContent[idx:])
 					if strings.TrimSpace(prefix) != "" {
-						afterChunk, _ := sjson.SetBytes(a.lastChunkTemplate, "choices.0.delta.content", prefix)
+						afterChunk, _ := sjson.SetBytes(a.lastChunkTemplate, field, prefix)
 						result = append(result, afterChunk)
 					}
 				} else {
-					afterChunk, _ := sjson.SetBytes(a.lastChunkTemplate, "choices.0.delta.content", afterContent)
+					afterChunk, _ := sjson.SetBytes(a.lastChunkTemplate, field, afterContent)
 					result = append(result, afterChunk)
 				}
 			}
